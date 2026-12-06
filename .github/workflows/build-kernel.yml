@@ -1,0 +1,139 @@
+name: Build LG G7 (judyln) KernelSU-Next Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "N0kernel branch (T = Android 13, U = Android 14)"
+        required: true
+        default: "T"
+        type: choice
+        options:
+          - T
+          - U
+      ksunext_ref:
+        description: "KernelSU-Next branch or tag"
+        required: true
+        default: "legacy"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libncurses5-dev libssl-dev python3 \
+            python-is-python3 unzip wget xz-utils zip
+
+      - name: Clone N0kernel source (${{ inputs.kernel_branch || 'T' }})
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch || 'T' }}" \
+            https://github.com/EmanuelCN/android_kernel_lge_sdm845.git kernel
+
+      - name: Integrate KernelSU-Next (${{ inputs.ksunext_ref || 'legacy' }})
+        working-directory: kernel
+        run: |
+          rm -rf KernelSU drivers/kernelsu
+          sed -i '/kernelsu/d' drivers/Makefile
+          sed -i '/kernelsu/d' drivers/Kconfig
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksunext_ref || 'legacy' }}/kernel/setup.sh" | bash -s "${{ inputs.ksunext_ref || 'legacy' }}"
+          python3 ../builder/scripts/apply_ksunext_patches.py
+
+      - name: Download Proton Clang 13 toolchain
+        run: |
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang.git proton-clang
+
+      - name: Compile kernel (lineageos_judyln_defconfig)
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/proton-clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LD=ld.lld
+          )
+          make "${MAKE_ARGS[@]}" lineageos_judyln_defconfig
+          grep -E "CONFIG_KSU|CONFIG_SECURITY_WRITABLE_HOOKS" out/.config
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
+
+      - name: Package AnyKernel3 flashable zip
+        run: |
+          IMAGE_PATH="kernel/out/arch/arm64/boot/Image.gz-dtb"
+          if [ ! -f "$IMAGE_PATH" ]; then
+            echo "Build output not found: $IMAGE_PATH"
+            exit 1
+          fi
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
+          cp "$IMAGE_PATH" AnyKernel3/Image.gz-dtb
+
+          cat << 'EOF' > AnyKernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=N0kernel-KSUNext for LG G7 (judyln)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=judyln
+          device.name2=judyln_lao_com
+          device.name3=LM-G710
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          ZIP_NAME="N0kernel-KSUNext-judyln-${{ inputs.kernel_branch || 'T' }}-$(date +%Y%m%d-%H%M).zip"
+          cd AnyKernel3
+          zip -r9 "../$ZIP_NAME" ./* -x .git\* README.md \*placeholder
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload flashable kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: N0kernel-KSUNext-judyln
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 14
